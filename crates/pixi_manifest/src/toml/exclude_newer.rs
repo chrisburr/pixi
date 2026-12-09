@@ -150,6 +150,10 @@ fn parse_conda_exemptions(
         }
 
         let span = entry.span;
+        if let Some(err) = duration_as_exemption(&name, &entry) {
+            errors.errors.push(err);
+            continue;
+        }
         let cutoff = match take_exemption_cutoff(&mut entry) {
             Ok(cutoff) => cutoff,
             Err(err) => {
@@ -182,6 +186,36 @@ fn parse_conda_exemptions(
     } else {
         Err(errors)
     }
+}
+
+/// Rejects an exemption written as a duration, like `polars = "0d"`.
+///
+/// An exemption is a version spec, so `"0d"` would only exempt the version
+/// `0d`, which in practice exempts nothing. This is easy to get wrong when
+/// moving from the deprecated top-level `[exclude-newer]` table, where
+/// `polars = "0d"` is a cutoff that lets every release of `polars` through.
+fn duration_as_exemption(name: &PackageName, entry: &Value<'_>) -> Option<toml_span::Error> {
+    let ValueInner::String(value) = entry.as_ref() else {
+        return None;
+    };
+    // A bare `"0"` parses as a duration too, but is also a plausible version.
+    if !value.chars().any(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let Ok(ExcludeNewer::Duration(_)) = ExcludeNewer::from_str(value) else {
+        return None;
+    };
+    Some(toml_span::Error {
+        kind: ErrorKind::Custom(
+            format!(
+                "an exemption is a version spec, not a cutoff: `{value}` only exempts version `{value}` of `{name}`. Use `\"*\"` to exempt every release of `{name}`, or a table with a cutoff such as `{{ version = \"*\", cutoff = \"{value}\" }}`",
+                name = name.as_source(),
+            )
+            .into(),
+        ),
+        span: entry.span,
+        line_info: None,
+    })
 }
 
 /// Removes the `cutoff` of an exemption table from `entry` and parses it,
@@ -501,6 +535,33 @@ exclude-newer = { cutoff = "7d", exemptions = { openssl = { version = "==3.2.1",
         let input = r#"exclude-newer = { cutoff = "7d", exemptions = { openssl = { version = "==3.2.1", cutoff = "now" } } }"#;
         let err = parse_conda(input).unwrap_err();
         assert_snapshot!(render_error(input, err));
+    }
+
+    #[test]
+    fn test_exemption_as_duration_is_rejected() {
+        let input = r#"exclude-newer = { cutoff = "2026-11-24", exemptions = { geant4 = "0d", pythia8 = "*" } }"#;
+        let err = parse_conda(input).unwrap_err();
+        assert_snapshot!(render_error(input, err));
+    }
+
+    #[test]
+    fn test_exemption_suggested_for_a_duration_is_valid() {
+        let config = parse_conda(
+            r#"exclude-newer = { cutoff = "2026-11-24", exemptions = { geant4 = { version = "*", cutoff = "0d" }, zero = "0" } }"#,
+        )
+        .unwrap();
+        assert_snapshot!(
+            serde_json::to_string_pretty(&config.exemptions).unwrap(),
+            @r#"
+        {
+          "geant4": {
+            "version": "*",
+            "cutoff": "0s"
+          },
+          "zero": "==0"
+        }
+        "#
+        );
     }
 
     #[test]

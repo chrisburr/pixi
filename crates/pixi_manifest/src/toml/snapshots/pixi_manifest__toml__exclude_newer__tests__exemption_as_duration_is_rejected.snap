@@ -1,0 +1,10 @@
+---
+source: crates/pixi_manifest/src/toml/exclude_newer.rs
+expression: "render_error(input, err)"
+---
+  × an exemption is a version spec, not a cutoff: `0d` only exempts version `0d` of `geant4`. Use `"*"` to exempt every release of `geant4`, or a table with a cutoff such as `{ version = "*", cutoff
+  │ = "0d" }`
+   ╭─[pixi.toml:1:67]
+ 1 │ exclude-newer = { cutoff = "2026-11-24", exemptions = { geant4 = "0d", pythia8 = "*" } }
+   ·                                                                   ──
+   ╰────
