@@ -241,6 +241,87 @@ def test_same_size_recipe_edit_triggers_rebuild(pixi: Path, simple_workspace: Wo
 
 
 @pytest.mark.slow
+@pytest.mark.skipif(CURRENT_PLATFORM.startswith("win"), reason="the build script is a bash script")
+def test_rebuild_does_not_see_files_of_previous_build(
+    pixi: Path, simple_workspace: Workspace
+) -> None:
+    """The build directory, and with it the host prefix, is reused when a
+    package is rebuilt. The host prefix must still hold only the host
+    dependencies, not the files the previous build installed into it: these
+    would shadow the files of the new build and end up in its package."""
+    name = simple_workspace.recipe["package"]["name"]
+    share = f"$PREFIX/share/{name}"
+
+    def build_script(file_name: str) -> list[str]:
+        return [
+            f'if [ -e "{share}" ]; then echo "stale files in the host prefix"; exit 1; fi',
+            f'mkdir -p "{share}"',
+            f'echo built > "{share}/{file_name}"',
+        ]
+
+    simple_workspace.recipe["build"] = {"script": build_script("first.txt")}
+    simple_workspace.write_files()
+    install(pixi, simple_workspace, expect_build=True)
+
+    simple_workspace.recipe["build"] = {"script": build_script("second.txt")}
+    simple_workspace.write_files()
+    install(pixi, simple_workspace, expect_build=True)
+
+    installed = simple_workspace.workspace_dir.joinpath(".pixi", "envs", "default", "share", name)
+    assert sorted(path.name for path in installed.iterdir()) == ["second.txt"]
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(CURRENT_PLATFORM.startswith("win"), reason="the build script is a bash script")
+def test_rebuild_resets_host_prefix_of_untracked_build_directory(
+    pixi: Path, simple_workspace: Workspace
+) -> None:
+    """A build directory last used by a pixi version that did not record
+    what its builds wrote into the prefixes may hold stale files in its host
+    prefix. Its prefixes are recreated, with their packages installed again,
+    before the next build."""
+    name = simple_workspace.recipe["package"]["name"]
+    stray = f"$PREFIX/share/{name}/stray.txt"
+    installed = "$PREFIX/ssl/cacert.pem"
+
+    def build_script(file_name: str) -> list[str]:
+        return [
+            f'if [ -e "{stray}" ]; then echo "stale files in the host prefix"; exit 1; fi',
+            f'if [ ! -e "{installed}" ]; then echo "host dependency not installed"; exit 1; fi',
+            f'mkdir -p "$PREFIX/share/{name}"',
+            f'echo built > "$PREFIX/share/{name}/{file_name}"',
+        ]
+
+    simple_workspace.recipe["requirements"] = {"host": ["ca-certificates"]}
+    simple_workspace.recipe["build"] = {"script": build_script("first.txt")}
+    simple_workspace.write_files()
+    install(pixi, simple_workspace, expect_build=True)
+
+    # Turn the build directory into one of an older pixi: no record of what
+    # the build did, and a file of an earlier build in the host prefix.
+    records = list(
+        simple_workspace.workspace_dir.joinpath(".pixi", "bld").glob("*/*/prefix-changes.json")
+    )
+    assert len(records) == 1
+    work_dir = records[0].parent
+    records[0].unlink()
+    (host_prefix,) = (
+        path
+        for path in work_dir.iterdir()
+        if path.name.startswith("host") and path.joinpath("conda-meta").is_dir()
+    )
+    host_prefix.joinpath("share", name).mkdir(parents=True, exist_ok=True)
+    host_prefix.joinpath("share", name, "stray.txt").write_text("stale")
+
+    simple_workspace.recipe["build"] = {"script": build_script("second.txt")}
+    simple_workspace.write_files()
+    install(pixi, simple_workspace, expect_build=True)
+
+    share = simple_workspace.workspace_dir.joinpath(".pixi", "envs", "default", "share", name)
+    assert sorted(path.name for path in share.iterdir()) == ["second.txt"]
+
+
+@pytest.mark.slow
 def test_project_model_change_trigger_rebuild(pixi: Path, simple_workspace: Workspace) -> None:
     simple_workspace.write_files()
     verify_cli_command(

@@ -46,7 +46,9 @@ use crate::{
     InstallPixiEnvironmentExt, InstallPixiEnvironmentSpec, InstantiateBackendKey,
     PrefixPlatformMismatchError, PrefixRecordOrigin, ProjectModelOverrides, SourceBuildError,
     SourceBuildPrefixKind,
-    build::{Dependencies, PixiRunExports, convert_extra_dependencies},
+    build::{
+        Dependencies, PixiRunExports, convert_extra_dependencies, prefix_changes::TrackedPrefixes,
+    },
     compute_data::{HasGateway, HasIoConcurrencySemaphore},
     injected_config::{ChannelConfigKey, EnabledProtocolsKey},
     inline_package::discover_backend,
@@ -537,6 +539,22 @@ async fn compute_inner(
     let build_source_dep_records = records_by_name(&build_source_dep_results);
     let host_source_dep_records = records_by_name(&host_source_dep_results);
     let directories = Directories::new(&work_directory, spec.build_environment.host_platform);
+    // The prefixes are reused with the build directory: undo what the
+    // previous build wrote into them, so they hold exactly the packages
+    // installed below.
+    let tracked_prefixes = Arc::new(TrackedPrefixes::new(
+        &work_directory,
+        vec![
+            directories.build_prefix.clone(),
+            directories.host_prefix.clone(),
+        ],
+    ));
+    run_blocking({
+        let tracked_prefixes = tracked_prefixes.clone();
+        move || tracked_prefixes.reset()
+    })
+    .await
+    .map_err(|e| SourceBuildError::CreateBuildEnvironmentDirectory(Arc::new(e)))?;
     let ((build_records, _build_install_result), (host_records, _host_install_result)) = ctx
         .try_compute2(
             async |ctx| {
@@ -667,6 +685,14 @@ async fn compute_inner(
 
     let editable =
         matches!(spec.build_profile, BuildProfile::Development) && spec.record.has_mutable_source();
+    // Snapshot the installed prefixes, to find out what the build writes
+    // into them. If this fails, the prefixes are recreated next time.
+    let prefix_snapshots = run_blocking({
+        let tracked_prefixes = tracked_prefixes.clone();
+        move || tracked_prefixes.snapshot()
+    })
+    .await
+    .map_err(|e| SourceBuildError::CreateBuildEnvironmentDirectory(Arc::new(e)))?;
     // Anything the backend reads it reads after this point; a file modified
     // later gets an unconfirmed fingerprint in the cache entry.
     let build_started = std::time::SystemTime::now();
@@ -701,7 +727,19 @@ async fn compute_inner(
             work_directory,
             channels: spec.channels.clone(),
         })
-        .await
+        .await;
+
+    // Record what the build, successful or not, wrote into the prefixes.
+    // They are left as they are for inspection and reset before the next
+    // build.
+    if let Some(snapshots) = prefix_snapshots {
+        let recorded = run_blocking(move || tracked_prefixes.record_changes(&snapshots)).await;
+        if let Err(err) = recorded {
+            tracing::debug!("failed to record the changes of the build prefixes: {err}");
+        }
+    }
+
+    let built = built
         .map_err_with(SourceBuildError::from)
         .map_err(unwrap_dispatcher_err)?;
 
@@ -1143,6 +1181,20 @@ fn map_cache_err(err: ArtifactCacheError) -> SourceBuildError {
         }
         ArtifactCacheError::Glob(err) => SourceBuildError::GlobSet(err),
         ArtifactCacheError::ArtifactFilename(path) => SourceBuildError::MissingOutputFile(path),
+    }
+}
+
+/// Runs blocking filesystem work on the blocking thread pool, propagating
+/// panics.
+async fn run_blocking<T: Send + 'static>(
+    task: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    match tokio::task::spawn_blocking(task).await {
+        Ok(result) => result,
+        Err(err) => match err.try_into_panic() {
+            Ok(payload) => std::panic::resume_unwind(payload),
+            Err(err) => Err(std::io::Error::other(err)),
+        },
     }
 }
 
