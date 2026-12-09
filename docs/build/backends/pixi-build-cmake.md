@@ -167,6 +167,24 @@ compilers = ["c", "cxx", "cuda"]
 !!! info "Comprehensive Compiler Documentation"
     For detailed information about available compilers, platform-specific behavior, and how conda-forge compilers work, see the [Compilers Documentation](../key_concepts/compilers.md).
 
+### `ignore-run-exports`
+
+- **Type**: `{ from-package = Array<String>, by-name = Array<String> }`
+- **Default**: no run exports are ignored
+- **Target Merge Behavior**: `Overwrite` - A platform-specific table completely replaces the base one
+
+Run exports of the build and host dependencies to leave out of the host and run requirements, like `requirements.ignore_run_exports` of a rattler-build recipe.
+`from-package` ignores every run export of the named packages, `by-name` ignores the run exports that add the named packages.
+
+```toml
+[package.build-dependencies]
+x86_64-microarch-level = "3.*"
+
+[package.build.config]
+# Build for x86-64-v3 without requiring such a CPU at install time
+ignore-run-exports = { from-package = ["x86_64-microarch-level"] }
+```
+
 
 ## Build Process
 

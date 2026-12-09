@@ -107,6 +107,18 @@ impl GenerateRecipe for CMakeGenerator {
             variants,
         );
 
+        let ignore_run_exports = &mut requirements.ignore_run_exports;
+        for name in &config.ignore_run_exports.from_package {
+            ignore_run_exports
+                .from_package
+                .push(Item::Value(Value::new_concrete(name.clone(), None)));
+        }
+        for name in &config.ignore_run_exports.by_name {
+            ignore_run_exports
+                .by_name
+                .push(Item::Value(Value::new_concrete(name.clone(), None)));
+        }
+
         // add necessary build tools
         for tool in ["cmake", "ninja"] {
             requirements.build.push(Item::Value(Value::new_concrete(
@@ -270,6 +282,44 @@ mod tests {
         ".source[0].path" => "[ ... path ... ]",
         ".build.script" => "[ ... script ... ]",
         });
+    }
+
+    #[tokio::test]
+    async fn test_ignore_run_exports_are_added_to_requirements() {
+        let project_model = project_fixture!({
+            "name": "foobar",
+            "version": "0.1.0",
+        });
+
+        let generated_recipe = CMakeGenerator::default()
+            .generate_recipe(
+                &project_model,
+                &CMakeBackendConfig {
+                    ignore_run_exports: config::IgnoreRunExportsConfig {
+                        from_package: vec!["x86_64-microarch-level".parse().unwrap()],
+                        by_name: vec!["libzlib".parse().unwrap()],
+                    },
+                    ..Default::default()
+                },
+                PathBuf::from("."),
+                Subdir::Linux64,
+                None,
+                &HashSet::new(),
+                vec![],
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("Failed to generate recipe");
+
+        insta::assert_yaml_snapshot!(generated_recipe.recipe.requirements.ignore_run_exports, @r"
+        by_name:
+          - libzlib
+        from_package:
+          - x86_64-microarch-level
+        ");
     }
 
     #[tokio::test]

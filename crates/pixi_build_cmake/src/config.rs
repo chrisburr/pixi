@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
 use pixi_build_backend::generated_recipe::BackendConfig;
+use rattler_conda_types::PackageName;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Deserialize, Serialize, Clone)]
@@ -23,6 +24,28 @@ pub struct CMakeBackendConfig {
     /// List of compilers to use (e.g., ["c", "cxx", "cuda"])
     /// If not specified, a default will be used
     pub compilers: Option<Vec<String>>,
+    /// Run exports of the build and host dependencies to ignore, like
+    /// `requirements.ignore_run_exports` of a rattler-build recipe
+    #[serde(default)]
+    pub ignore_run_exports: IgnoreRunExportsConfig,
+}
+
+/// Run exports to leave out of the host and run requirements.
+#[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct IgnoreRunExportsConfig {
+    /// Ignore every run export of these packages
+    #[serde(default)]
+    pub from_package: Vec<PackageName>,
+    /// Ignore the run exports that add these packages
+    #[serde(default)]
+    pub by_name: Vec<PackageName>,
+}
+
+impl IgnoreRunExportsConfig {
+    fn is_empty(&self) -> bool {
+        self.from_package.is_empty() && self.by_name.is_empty()
+    }
 }
 
 impl BackendConfig for CMakeBackendConfig {
@@ -36,6 +59,7 @@ impl BackendConfig for CMakeBackendConfig {
     /// - env: Platform env vars override base, others merge
     /// - extra_input_globs: Platform-specific completely replaces base
     /// - compilers: Platform-specific completely replaces base
+    /// - ignore_run_exports: Platform-specific completely replaces base
     fn merge_with_target_config(&self, target_config: &Self) -> miette::Result<Self> {
         Ok(Self {
             extra_args: if target_config.extra_args.is_empty() {
@@ -58,6 +82,11 @@ impl BackendConfig for CMakeBackendConfig {
                 .compilers
                 .clone()
                 .or_else(|| self.compilers.clone()),
+            ignore_run_exports: if target_config.ignore_run_exports.is_empty() {
+                self.ignore_run_exports.clone()
+            } else {
+                target_config.ignore_run_exports.clone()
+            },
         })
     }
 }
@@ -68,7 +97,7 @@ mod tests {
     use serde_json::json;
     use std::path::PathBuf;
 
-    use super::CMakeBackendConfig;
+    use super::{CMakeBackendConfig, IgnoreRunExportsConfig};
 
     #[test]
     fn test_ensure_deserialize_from_empty() {
@@ -88,6 +117,10 @@ mod tests {
             debug_dir: Some(PathBuf::from("/base/debug")),
             extra_input_globs: vec!["*.base".to_string()],
             compilers: Some(vec!["cxx".to_string()]),
+            ignore_run_exports: IgnoreRunExportsConfig {
+                from_package: vec!["x86_64-microarch-level".parse().unwrap()],
+                by_name: vec![],
+            },
         };
 
         let mut target_env = indexmap::IndexMap::new();
@@ -100,6 +133,10 @@ mod tests {
             debug_dir: None,
             extra_input_globs: vec!["*.target".to_string()],
             compilers: Some(vec!["c".to_string(), "cuda".to_string()]),
+            ignore_run_exports: IgnoreRunExportsConfig {
+                from_package: vec![],
+                by_name: vec!["libzlib".parse().unwrap()],
+            },
         };
 
         let merged = base_config
@@ -131,6 +168,9 @@ mod tests {
             merged.compilers,
             Some(vec!["c".to_string(), "cuda".to_string()])
         );
+
+        // ignore_run_exports should be completely overridden by target
+        assert_eq!(merged.ignore_run_exports, target_config.ignore_run_exports);
     }
 
     #[test]
@@ -144,6 +184,10 @@ mod tests {
             debug_dir: Some(PathBuf::from("/base/debug")),
             extra_input_globs: vec!["*.base".to_string()],
             compilers: Some(vec!["cxx".to_string()]),
+            ignore_run_exports: IgnoreRunExportsConfig {
+                from_package: vec!["x86_64-microarch-level".parse().unwrap()],
+                by_name: vec![],
+            },
         };
 
         let empty_target_config = CMakeBackendConfig::default();
@@ -158,5 +202,24 @@ mod tests {
         assert_eq!(merged.debug_dir, Some(PathBuf::from("/base/debug")));
         assert_eq!(merged.extra_input_globs, vec!["*.base".to_string()]);
         assert_eq!(merged.compilers, Some(vec!["cxx".to_string()]));
+        assert_eq!(merged.ignore_run_exports, base_config.ignore_run_exports);
+    }
+
+    #[test]
+    fn test_deserialize_ignore_run_exports() {
+        let config = serde_json::from_value::<CMakeBackendConfig>(json!({
+            "ignore-run-exports": {
+                "from-package": ["x86_64-microarch-level"],
+                "by-name": ["libzlib"],
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            config.ignore_run_exports,
+            IgnoreRunExportsConfig {
+                from_package: vec!["x86_64-microarch-level".parse().unwrap()],
+                by_name: vec!["libzlib".parse().unwrap()],
+            }
+        );
     }
 }
